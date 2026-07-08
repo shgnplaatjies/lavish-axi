@@ -939,6 +939,97 @@ test("session URLs can disable the layout gate for one open", async () => {
   }
 });
 
+test("chrome tab adopts the artifact's real <title>, and falls back to the file basename when it has none", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const titled = path.join(dir, "titled.html");
+  const untitled = path.join(dir, "untitled.html");
+  await writeFile(titled, "<!doctype html><html><head><title>Quarterly Report</title></head><body></body></html>");
+  await writeFile(untitled, "<!doctype html><html><body>no title here</body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const titledOpen = await (
+      await fetch(`${base}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: titled }),
+      })
+    ).json();
+    const untitledOpen = await (
+      await fetch(`${base}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: untitled }),
+      })
+    ).json();
+
+    const titledChrome = await (await fetch(titledOpen.url)).text();
+    const untitledChrome = await (await fetch(untitledOpen.url)).text();
+
+    assert.match(titledChrome, /<title>Quarterly Report · Lavish<\/title>/);
+    assert.doesNotMatch(untitledChrome, /<title>Lavish Editor<\/title>/);
+    assert.match(untitledChrome, /<title>untitled\.html · Lavish<\/title>/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("editing an open artifact's <title> pushes a live tab title/favicon update over SSE", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><head><title>Draft</title></head><body>v1</body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await (
+      await fetch(`${base}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: artifact }),
+      })
+    ).json();
+    await fetch(open.url); // starts the file watcher for this session
+
+    const controller = new AbortController();
+    const res = await fetch(`${base}/events/${open.key}`, { signal: controller.signal });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const nextReloadMeta = async () => {
+      const deadline = Date.now() + 3000;
+      while (true) {
+        const match = buffer.match(/^event: reload\ndata: (.+)\n\n/m);
+        if (match) {
+          buffer = buffer.replace(match[0], "");
+          return JSON.parse(match[1]);
+        }
+        const remaining = Math.max(1, deadline - Date.now());
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("timed out waiting for reload event")), remaining),
+          ),
+        ]);
+        if (done) throw new Error("event stream closed before a reload event");
+        buffer += decoder.decode(value, { stream: true });
+      }
+    };
+
+    await writeFile(artifact, "<!doctype html><html><head><title>Published</title></head><body>v2</body></html>");
+    const meta = await nextReloadMeta();
+
+    assert.equal(meta.title, "Published · Lavish");
+    assert.match(meta.faviconHref, /^data:image\/svg\+xml,/);
+
+    controller.abort();
+    await reader.cancel().catch(() => {});
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("serve rejects fast when the bind host is unavailable", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   try {
@@ -2603,6 +2694,15 @@ test("extractArtifactHead falls back to the default for missing or relative favi
   // Relative hrefs would not resolve against the chrome page, so they fall back.
   const relative = extractArtifactHead('<head><link rel="icon" href="favicon.png"></head>');
   assert.match(relative.faviconTag, /data:image\/svg\+xml/);
+});
+
+test("extractArtifactHead also returns a bare faviconHref for live client-side updates", () => {
+  const none = extractArtifactHead("<head></head>");
+  assert.match(none.faviconHref, /^data:image\/svg\+xml,/);
+  assert.ok(none.faviconTag.includes(none.faviconHref), "default tag embeds the default href");
+
+  const adopted = extractArtifactHead('<head><link rel="icon" href="https://example.com/fav.ico"></head>');
+  assert.equal(adopted.faviconHref, "https://example.com/fav.ico");
 });
 
 test("extractArtifactHead does not hang on an unterminated link tag", () => {

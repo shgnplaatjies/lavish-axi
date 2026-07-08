@@ -365,13 +365,12 @@ export async function serve({
         return;
       }
       await watchSession(session, watchers, events, logEvent);
-      const artifactHtml = await readFile(session.file, "utf8").catch(() => "");
-      const { faviconTag, title } = extractArtifactHead(artifactHtml);
+      const { faviconTag, title } = await readArtifactMeta(session.file);
       res.type("html").send(
         createChromeHtml(session, {
           layoutGateEnabled: shouldEnableLayoutGate(req.query || {}),
           faviconTag,
-          title: title ? `${title} · Lavish` : "Lavish Editor",
+          title,
         }),
       );
     } catch (error) {
@@ -429,10 +428,12 @@ export async function serve({
       sseClients.add(res);
       refreshIdleTimer();
       const session = await store.findByKey(req.params.key);
-      const sendReload = (key) => {
-        if (key === req.params.key) {
-          res.write("event: reload\ndata: {}\n\n");
-        }
+      const sendReload = async (key) => {
+        if (key !== req.params.key) return;
+        // Re-read the artifact so a live-edited <title>/favicon reaches the open tab
+        // without a manual reload; the sandboxed iframe can't push this itself.
+        const meta = session?.file ? await readArtifactMeta(session.file) : {};
+        res.write(`event: reload\ndata: ${JSON.stringify(meta)}\n\n`);
       };
       const sendAgentReply = (key, text) => {
         if (key === req.params.key) {
@@ -858,8 +859,18 @@ function normalizeFlagValue(value) {
   return value === undefined || value === null ? "" : String(value).trim().toLowerCase();
 }
 
-const LAVISH_DEFAULT_FAVICON =
-  "<link rel=\"icon\" href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>\u{1F48E}</text></svg>\">";
+const LAVISH_DEFAULT_FAVICON_HREF =
+  "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>\u{1F48E}</text></svg>";
+const LAVISH_DEFAULT_FAVICON = `<link rel="icon" href="${LAVISH_DEFAULT_FAVICON_HREF}">`;
+
+// Reads the artifact off disk and derives the outer chrome tab's title + favicon from
+// it. Used both for the initial /session/:key render and for pushing a live update when
+// the watched file changes, so the two stay derived from one place.
+async function readArtifactMeta(file) {
+  const artifactHtml = await readFile(file, "utf8").catch(() => "");
+  const { faviconTag, faviconHref, title } = extractArtifactHead(artifactHtml);
+  return { faviconTag, faviconHref, title: `${title || path.basename(file)} · Lavish` };
+}
 
 function readTagAttr(tag, name) {
   // Tokenize real attributes rather than searching for the bare name anywhere in
@@ -889,17 +900,19 @@ function readTagAttr(tag, name) {
 export function extractArtifactHead(html) {
   const head = String(html || "").slice(0, 10000);
   let faviconTag = LAVISH_DEFAULT_FAVICON;
+  let faviconHref = LAVISH_DEFAULT_FAVICON_HREF;
   const linkTags = head.match(/<link\b(?:"[^"]*"|'[^']*'|[^"'>])*>/gi) || [];
   const iconTag = linkTags.find((tag) => /(^|\s)icon(\s|$)/i.test(readTagAttr(tag, "rel")));
   const iconHref = iconTag ? readTagAttr(iconTag, "href") : "";
   if (iconHref && /^(data:|https?:|\/\/)/i.test(iconHref)) {
     const safeHref = iconHref.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
     faviconTag = `<link rel="icon" href="${safeHref}">`;
+    faviconHref = iconHref;
   }
   let title = "";
   const titleMatch = head.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   if (titleMatch) title = titleMatch[1].replace(/\s+/g, " ").trim();
-  return { faviconTag, title };
+  return { faviconTag, faviconHref, title };
 }
 
 export function createChromeHtml(

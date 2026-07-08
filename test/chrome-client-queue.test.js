@@ -24,6 +24,7 @@ async function createChromeHarness({
   const timers = new Map();
   const srcLoads = [];
   let nextTimerId = 1;
+  let docTitle = "";
 
   function fakeSetTimeout(fn, ms) {
     const timer = {
@@ -168,15 +169,26 @@ async function createChromeHarness({
     },
     document: {
       body: element("body"),
+      head: element("head"),
+      get title() {
+        return docTitle;
+      },
+      set title(value) {
+        docTitle = value;
+      },
       getElementById(id) {
         return element(id);
+      },
+      querySelector(selector) {
+        if (selector === 'link[rel="icon"]') return elements.get("favicon-link") || null;
+        return null;
       },
       addEventListener(type, handler, capture) {
         if (!documentListeners.has(type)) documentListeners.set(type, []);
         documentListeners.get(type).push({ handler, capture: Boolean(capture) });
       },
       createElement(tag) {
-        const el = element(`${tag}-${elements.size}`);
+        const el = tag === "link" ? element("favicon-link") : element(`${tag}-${elements.size}`);
         el.tagName = tag.toUpperCase();
         return el;
       },
@@ -237,6 +249,9 @@ async function createChromeHarness({
     },
     queued() {
       return JSON.parse(storage.get("lavish-axi:queued:abc") || "[]");
+    },
+    documentTitle() {
+      return docTitle;
     },
     runTimers,
     srcLoads,
@@ -631,7 +646,7 @@ test("layout gate timeout re-arms on reload", async () => {
   assert.equal(chrome.element("layoutGateOverlay").hidden, true);
   assert.equal(chrome.element("layoutIssueBanner").hidden, false);
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.eventSource().listeners.get("reload")({ data: "{}" });
 
   assert.equal(chrome.element("layoutGateOverlay").hidden, false);
   assert.equal(chrome.element("body").classList.contains("layout-gate-active"), true);
@@ -644,6 +659,26 @@ test("layout gate timeout re-arms on reload", async () => {
 
   assert.equal(chrome.element("layoutGateOverlay").hidden, false);
   assert.match(chrome.element("layoutGateTitle").innerHTML, /Fixing a layout issue/);
+});
+
+test("a reload event with artifact meta updates the tab title and favicon", async () => {
+  const chrome = await createChromeHarness();
+
+  chrome.eventSource().listeners.get("reload")({
+    data: JSON.stringify({ title: "Published Board · Lavish", faviconHref: "data:image/svg+xml,<svg>2</svg>" }),
+  });
+
+  assert.equal(chrome.documentTitle(), "Published Board · Lavish");
+  assert.equal(chrome.element("favicon-link").href, "data:image/svg+xml,<svg>2</svg>");
+});
+
+test("a reload event with no meta leaves the tab title and favicon untouched", async () => {
+  const chrome = await createChromeHarness();
+
+  chrome.eventSource().listeners.get("reload")({ data: "{}" });
+
+  assert.equal(chrome.documentTitle(), "");
+  assert.equal(chrome.element("favicon-link").href, undefined);
 });
 
 test("layout gate manual override reveals immediately", async () => {
@@ -668,7 +703,7 @@ test("layout gate manual override stays bypassed on reload", async () => {
     layout_warnings: [{ selector: "html", kind: "content-overlap", severity: "error" }],
   });
   chrome.element("layoutGateAction").onclick();
-  chrome.eventSource().listeners.get("reload")();
+  chrome.eventSource().listeners.get("reload")({ data: "{}" });
 
   assert.equal(chrome.element("layoutGateOverlay").hidden, true);
   assert.equal(chrome.element("body").classList.contains("layout-gate-active"), false);
