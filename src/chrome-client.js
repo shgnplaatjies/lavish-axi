@@ -668,6 +668,24 @@ function resetFrame() {
   frame.src = artifactSrc || frame.src;
 }
 
+// The server derives the tab title/favicon from the artifact's own <head>, since the
+// sandboxed iframe (no allow-same-origin) can't push them itself. Applied on initial
+// render via the static <title>/<link> tags, and again here so a live-edited artifact
+// title/favicon updates the open tab without a manual reload.
+function applyArtifactMeta(meta) {
+  if (!meta) return;
+  if (meta.title) document.title = meta.title;
+  if (meta.faviconHref) {
+    let iconLink = /** @type {HTMLLinkElement} */ (document.querySelector('link[rel="icon"]'));
+    if (!iconLink) {
+      iconLink = /** @type {HTMLLinkElement} */ (document.createElement("link"));
+      iconLink.rel = "icon";
+      document.head.appendChild(iconLink);
+    }
+    iconLink.href = meta.faviconHref;
+  }
+}
+
 function loadFrame() {
   if (artifactSrc) frame.src = artifactSrc;
 }
@@ -800,7 +818,10 @@ frame.addEventListener("load", () => {
 initializeLayoutGate();
 
 const events = new EventSource("/events/" + key);
-events.addEventListener("reload", () => resetFrame());
+events.addEventListener("reload", (event) => {
+  applyArtifactMeta(JSON.parse(event.data || "{}"));
+  resetFrame();
+});
 events.addEventListener("chrome-reload", () => reloadAfterServerRestart());
 events.addEventListener("agent-reply", (event) => addChat("agent", JSON.parse(event.data).text));
 events.addEventListener("chat-sync", (event) => syncChat(JSON.parse(event.data).chat || []));
